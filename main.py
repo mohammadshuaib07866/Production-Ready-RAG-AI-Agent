@@ -1,0 +1,238 @@
+import os
+import logging
+import uuid
+
+from fastapi import FastAPI
+import inngest
+import inngest.fast_api
+
+from inngest.experimental import ai
+from dotenv import load_dotenv
+
+from data_loader import load_and_chunks_pdf, embed_texts
+from vector_db import QdrantStorage
+
+from custom_types import (
+    RAGChunkANDSrc,
+    RAGSearchResult,
+    RAGUpsertResult,
+)
+
+# =========================================================
+# LOAD ENV VARIABLES
+# =========================================================
+load_dotenv()
+
+# =========================================================
+# CREATE INNGEST CLIENT
+# =========================================================
+inngest_client = inngest.Inngest(
+    app_id="rag_app",
+    logger=logging.getLogger("uvicorn"),
+    is_production=False,
+    serializer=inngest.PydanticSerializer(),
+)
+
+# =========================================================
+# INGEST PDF FUNCTION
+# =========================================================
+@inngest_client.create_function(
+    fn_id="rag_ingest_pdf",
+    trigger=inngest.TriggerEvent(event="rag/ingest_pdf"),
+)
+async def rag_ingest_pdf(ctx: inngest.Context):
+
+    def _load(ctx: inngest.Context) -> RAGChunkANDSrc:
+
+        pdf_path = ctx.event.data["pdf_path"]
+
+        source_id = ctx.event.data.get(
+            "source_id",
+            pdf_path
+        )
+
+        chunks = load_and_chunks_pdf(pdf_path)
+
+        return RAGChunkANDSrc(
+            chunks=chunks,
+            source_id=source_id,
+        )
+
+    def _upsert(
+        chunks_and_src: RAGChunkANDSrc
+    ) -> RAGUpsertResult:
+
+        chunks = chunks_and_src.chunks
+        source_id = chunks_and_src.source_id
+
+        # Generate embeddings
+        vecs = embed_texts(chunks)
+
+        # Stable UUIDs
+        ids = [
+            str(
+                uuid.uuid5(
+                    uuid.NAMESPACE_URL,
+                    f"{source_id}:{i}"
+                )
+            )
+            for i in range(len(chunks))
+        ]
+
+        # Metadata payloads
+        payloads = [
+            {
+                "source": source_id,
+                "text": chunks[i],
+            }
+            for i in range(len(chunks))
+        ]
+
+        # Store in Qdrant
+        store = QdrantStorage()
+
+        store.upsert(
+            ids,
+            vecs,
+            payloads
+        )
+
+        return RAGUpsertResult(
+            ingested=len(chunks)
+        )
+
+    chunks_and_src = await ctx.step.run(
+        "load-and-chunk",
+        lambda: _load(ctx),
+        output_type=RAGChunkANDSrc,
+    )
+
+    ingested = await ctx.step.run(
+        "embed-and-upsert",
+        lambda: _upsert(chunks_and_src),
+        output_type=RAGUpsertResult,
+    )
+
+    return ingested.model_dump()
+
+# =========================================================
+# QUERY FUNCTION
+# =========================================================
+@inngest_client.create_function(
+    fn_id="rag_query_pdf",
+    trigger=inngest.TriggerEvent(event="rag/query"),
+)
+async def rag_query_pdf_ai(ctx: inngest.Context):
+
+    def _search(
+        question: str,
+        top_k: int = 5
+    ) -> RAGSearchResult:
+
+        # Embed query
+        query_vec = embed_texts(
+            [question]
+        )[0]
+
+        # Search vector DB
+        store = QdrantStorage()
+
+        found = store.search(
+            query_vec,
+            top_k
+        )
+
+        return RAGSearchResult(
+            contexts=found["contexts"],
+            sources=found["sources"],
+        )
+
+    # User input
+    question = ctx.event.data["question"]
+
+    top_k = int(
+        ctx.event.data.get("top_k", 5)
+    )
+
+    # Search relevant chunks
+    found = await ctx.step.run(
+        "embed-and-search",
+        lambda: _search(question, top_k),
+        output_type=RAGSearchResult,
+    )
+
+    # Build context
+    context_block = "\n\n".join(
+        f"- {c}"
+        for c in found.contexts
+    )
+
+    user_content = (
+        "Use the following context "
+        "to answer the question.\n\n"
+        f"Context:\n{context_block}\n\n"
+        f"Question: {question}\n\n"
+        "Answer only using the provided context."
+    )
+
+    # OpenAI adapter
+    adapter = ai.openai.Adapter(
+        auth_key=os.getenv(
+            "OPENAI_API_KEY"
+        ),
+        model="gpt-4o-mini",
+    )
+
+    # Generate answer
+    res = await ctx.step.ai.infer(
+        "llm-answer",
+        adapter=adapter,
+        body={
+            "max_tokens": 1024,
+            "temperature": 0.2,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You answer questions "
+                        "using only the provided context."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": user_content,
+                },
+            ],
+        },
+    )
+
+    answer = (
+        res["choices"][0]
+        ["message"]["content"]
+        .strip()
+    )
+
+    return {
+        "answer": answer,
+        "sources": found.sources,
+        "num_contexts": len(
+            found.contexts
+        ),
+    }
+
+# =========================================================
+# FASTAPI APP
+# =========================================================
+app = FastAPI()
+
+# =========================================================
+# SERVE INNGEST FUNCTIONS
+# =========================================================
+inngest.fast_api.serve(
+    app,
+    inngest_client,
+    [
+        rag_ingest_pdf,
+        rag_query_pdf_ai,
+    ],
+)
